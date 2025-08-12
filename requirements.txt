@@ -1,0 +1,9 @@
+Js2Py==0.68
+regex
+# Core dependencies
+setuptools
+wheel
+
+# Development dependencies
+pytest
+tox
