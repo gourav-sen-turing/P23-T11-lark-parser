@@ -182,3 +182,77 @@ Questions about code are best asked on [gitter](https://gitter.im/lark-parser/Lo
 For anything else, I can be reached by email at erezshin at gmail com.
 
  -- [Erez](https://github.com/erezsh)
+
+# Turn 1: Model B response
+
+## Overview
+Based on my analysis of the failing tests and codebase, here's what needs to be implemented:
+
+## Current State
+1. **`find_grammar_errors()` function exists but is a stub** - it currently just returns an empty list `[]`
+2. **`GRAMMAR_ERRORS` constant exists** - defines various grammar error patterns and example strings
+3. **`_translate_parser_exception()` exists but is a stub** - returns `None` and should translate parser exceptions to user-friendly messages
+4. **`on_error` parameter is not properly propagated** - The `on_error` parameter in `Lark.parse()` is not being passed through the parser chain
+
+## Functionality to Build
+
+### 1. Implement `find_grammar_errors(text, start='start')`
+Based on the test expectations in `test_find_grammar_errors`:
+- Parse the grammar text and catch parsing errors
+- Return a list of tuples `(error_object, error_string)` where:
+  - `error_object` has a `.line` attribute indicating the line number of the error
+  - `error_string` is a string representation of the error
+- Should detect errors like:
+  - Missing colons after rule names (e.g., `b rule` instead of `b: rule`)
+  - Invalid characters in rules (e.g., `@#$#@$@&&`)
+  - Invalid terminal definitions (e.g., `B.: "hello"` - dot in terminal name)
+  - Orphaned `|` operators without proper rule context
+
+### 2. Implement `_translate_parser_exception(parse, e)`
+This function should:
+- Take a parser function and an exception (typically `UnexpectedToken`)
+- Use the parser puppet mechanism to analyze what went wrong
+- Return a user-friendly error message based on the `GRAMMAR_ERRORS` patterns
+- Return `None` if it can't determine a specific grammar error
+
+### 3. Fix `on_error` parameter propagation
+The flow should be:
+1. `Lark.parse(text, start, on_error)`
+2. → `ParsingFrontend.parse(text, start, on_error)`
+3. → `LALR_Parser.parse(lexer, start, on_error)`
+4. → `_Parser.parse(lexer, start, on_error)`
+
+Currently, the `on_error` parameter is lost at step 2.
+
+## Implementation Approach
+
+### Phase 1: Fix parameter propagation
+1. Update `ParsingFrontend.parse()` to pass `on_error` to the parser
+2. Update `LALR_Parser.parse()` to pass `on_error` to the internal parser
+3. Update `_Parser.parse()` to handle the `on_error` callback
+
+### Phase 2: Implement error translation
+1. Implement `_translate_parser_exception()` to:
+   - Create a parser puppet from the error state
+   - Use `_search_puppet()` to explore possible valid continuations
+   - Match the error pattern against `GRAMMAR_ERRORS` patterns
+   - Return appropriate error message
+
+### Phase 3: Implement `find_grammar_errors()`
+1. Try to parse the grammar using `_get_parser().parse()`
+2. Catch parsing exceptions and collect them
+3. Use `_translate_parser_exception()` to get friendly error messages
+4. Continue parsing from error states to find multiple errors
+5. Return list of (error, message) tuples with line numbers
+
+## Key Challenges
+1. **Error Recovery**: Need to implement a way to continue parsing after encountering an error to find multiple grammar errors
+2. **Pattern Matching**: Need to match parser errors to the patterns defined in `GRAMMAR_ERRORS`
+3. **Parser Puppet Usage**: Need to effectively use the parser puppet mechanism to analyze error states
+
+## Testing Strategy
+The failing tests expect:
+- Specific line numbers for errors
+- Multiple errors to be detected in a single pass
+- Various error types to be properly identified
+- Import and extension errors to be caught
