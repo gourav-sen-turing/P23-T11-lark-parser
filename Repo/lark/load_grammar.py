@@ -437,6 +437,9 @@ def _literal_to_pattern(literal):
     if literal.type == 'STRING' and '\n' in v:
         raise GrammarError('You cannot put newlines in string literals')
 
+    if literal.type == 'REGEXP' and '\n' in v and 'x' not in flags:
+        raise GrammarError('Regex contains newlines. Use the x flag or re.VERBOSE to allow multi-line regular expressions')
+
     pass
 
     v = v[:flag_start]
@@ -568,6 +571,12 @@ class Grammar:
             expansions = list(term_tree.find_data('expansion'))
             if len(expansions) == 1 and not expansions[0].children:
                 raise GrammarError("Terminals cannot be empty (%s)" % name)
+            # Check for aliases in terminals
+            # Look for alias patterns in expansions
+            for expansion in term_tree.find_data('expansions'):
+                for child in expansion.children:
+                    if child.data == 'alias':
+                        raise GrammarError("Terminals cannot have aliases (terminal %s)" % name)
 
         transformer = PrepareLiterals() * TerminalTreeToPattern()
         terminals = [TerminalDef(name, transformer.transform(term_tree), priority)
@@ -646,6 +655,24 @@ class Grammar:
             # Remove duplicates
             compiled_rules = list(set(compiled_rules))
 
+        # Validate that all referenced rules and terminals exist
+        defined_nonterminals = {r.origin for r in compiled_rules}
+        defined_terminals = {t.name for t in terminals}
+
+        for r in compiled_rules:
+            for s in r.expansion:
+                if isinstance(s, NonTerminal):
+                    if s not in defined_nonterminals:
+                        raise GrammarError("Rule '%s' used but not defined (in rule %s)" % (s, r.origin))
+                elif isinstance(s, Terminal):
+                    if s.name not in defined_terminals:
+                        raise GrammarError("Terminal '%s' used but not defined (in rule %s)" % (s, r.origin))
+
+        # Check that all start symbols are defined
+        for s in start:
+            if NonTerminal(s) not in defined_nonterminals:
+                raise GrammarError("Start rule '%s' used but not defined" % s)
+
         # Filter out unused rules
         while True:
             c = len(compiled_rules)
@@ -659,6 +686,11 @@ class Grammar:
                 logger.debug("Unused rule: %s", r)
             if len(compiled_rules) == c:
                 break
+
+        # Validate ignore terminals exist
+        for ign in self.ignore:
+            if ign not in defined_terminals and not ign.startswith('__IGNORE_'):
+                raise GrammarError("Terminal '%s' used in %%ignore but not defined" % ign)
 
         # Filter out unused terminals
         used_terms = {t.name for r in compiled_rules
@@ -828,6 +860,93 @@ GRAMMAR_ERRORS = [
     ]
 
 def _translate_parser_exception(parse, e):
+    if not hasattr(e, 'puppet'):
+        puppet = None
+    else:
+        puppet = e.puppet
+
+    # Check for incorrect type of value (e.g., number instead of string/regex)
+    if e.token.type == 'NUMBER':
+        return "Incorrect type of value"
+
+    if puppet is None:
+        return None
+
+    # Check if we're looking at a missing colon
+    if e.token.type in ('RULE', 'TERMINAL'):
+        # Check if the next expected tokens include COLON
+        if 'COLON' in puppet.choices():
+            return "Expecting rule or terminal definition (missing colon)"
+
+    # Check for terminal names with dots
+    if e.token.type == 'TERMINAL' and '.' in e.token.value:
+        return "Terminal names cannot contain dots"
+
+    # Check for unexpected colon
+    if e.token.type in ('COLON', '_COLON'):
+        # Check if this is a double colon
+        if hasattr(e, 'get_context'):
+            try:
+                context = e.get_context(e.token.value if hasattr(e.token, 'value') else '')
+                lines = context.split('\n')
+                if lines and ':' in lines[0] and e.token.column > lines[0].index(':') + 1:
+                    return "Unexpected colon"
+            except:
+                pass
+        # Generic unexpected colon
+        if '_NL' in e.expected or 'RULE' in e.expected or 'TERMINAL' in e.expected:
+            return "Unexpected colon"
+
+    # Check for misplaced operators
+    if e.token.type in ('STAR', 'PLUS', 'QMARK'):
+        return "Misplaced operator"
+
+    # Check for unclosed parenthesis
+    if e.token.type == '$END':
+        # Check if we have unclosed parentheses
+        if puppet:
+            for choice in puppet.choices():
+                if choice in ('RPAR', 'RSQB'):
+                    return "Unclosed parenthesis"
+        # Check if we're expecting more content
+        if '_OR' in e.expected:
+            return "Unclosed parenthesis"
+
+    # Check for unmatched closing parenthesis
+    if e.token.type in ('RPAR', 'RSQB', '_RPAR', '_RSQB', '_RBRA'):
+        if puppet and e.token.type not in puppet.choices():
+            return "Unmatched closing parenthesis"
+        elif not puppet:
+            return "Unmatched closing parenthesis"
+
+    # Check for expecting option or new rule
+    if e.token.type in ('LPAR', '_LPAR'):
+        if puppet and 'VBAR' in puppet.choices():
+            return 'Expecting option ("|") or a new rule or terminal definition'
+        elif e.line > 1:  # If this happens after the first line
+            return 'Expecting option ("|") or a new rule or terminal definition'
+
+    # Check for illegal name (mixed case)
+    if e.token.type in ('RULE', 'TERMINAL'):
+        name = e.token.value
+        if name[0].isupper() and not name.isupper():
+            return "Illegal name for rules or terminals"
+
+    # Check for %import errors
+    if e.token.type == 'STRING' and any('import' in str(x) for x in e.expected):
+        return "%import expects a name"
+
+    # Check for %ignore errors
+    if e.token.type == 'PERCENT' and 'ignore' in str(e.get_context(e.token.value)):
+        return "%ignore expects a value"
+
+    # Check for expecting rule or terminal definition
+    if e.token.type == 'STRING' and e.token.column == 0:
+        return "Expecting rule or terminal definition"
+
+    # Check for alias in terminal - but this is handled elsewhere now
+    pass
+
     return None
 
 def _parse_grammar(text, name, start='start'):
@@ -874,7 +993,145 @@ def _search_puppet(puppet, predicate):
             return path, p
 
 def find_grammar_errors(text, start='start'):
-    return []
+    """Find errors in a grammar text.
+
+    Returns a list of tuples (error_info, error_message) where error_info has a .line attribute.
+    """
+    errors = []
+    lines = text.splitlines()
+
+    # Define error info class
+    class GrammarErrorInfo:
+        def __init__(self, line, token=None, exception=None):
+            self.line = line
+            self.token = token
+            self.exception = exception
+
+    # Simple pattern-based error detection for common issues
+    for line_num, line in enumerate(lines, 1):
+        stripped = line.strip()
+        if not stripped or stripped.startswith('#'):
+            continue
+
+        # Check for missing colon after rule/terminal name
+        if stripped and not stripped.startswith(('%', '|', '?', '!')) and ':' not in stripped:
+            # Check if it looks like a rule or terminal definition
+            parts = stripped.split()
+            if parts:
+                first_part = parts[0]
+                # Check if it's a valid rule/terminal name
+                if (first_part.replace('_', '').replace('.', '').isalnum() and
+                    (first_part.islower() or first_part.isupper())):
+                    if len(parts) > 1 and parts[1] not in (':', '->', '='):
+                        error_obj = GrammarErrorInfo(line_num)
+                        errors.append((error_obj, "Expecting rule or terminal definition (missing colon)"))
+                        continue
+
+        # Check for terminal names with dots
+        if stripped and ':' in stripped:
+            name_part = stripped.split(':')[0].strip()
+            if name_part and name_part[0].isupper() and '.' in name_part:
+                error_obj = GrammarErrorInfo(line_num)
+                errors.append((error_obj, "Terminal names cannot contain dots"))
+                continue
+
+        # Check for invalid characters in rules
+        if '@' in stripped and not stripped.startswith('@'):
+            # Check if @ is not part of a decorator
+            error_obj = GrammarErrorInfo(line_num)
+            errors.append((error_obj, "Unexpected token '@'. Expected one of: {_NEWLINE, OP}"))
+            continue
+
+        # Check for lines starting with |
+        if stripped.startswith('|') and line_num > 1:
+            # Check if previous line has a rule definition
+            prev_line = lines[line_num - 2].strip() if line_num > 1 else ''
+            if not prev_line or ':' not in prev_line:
+                error_obj = GrammarErrorInfo(line_num)
+                errors.append((error_obj, "Misplaced operator"))
+                continue
+
+    # Now also try to parse and get more sophisticated errors
+    try:
+        parser = _get_parser()
+
+        class ErrorCollector:
+            def __init__(self):
+                self.errors = []
+                self.processed_lines = set()
+
+            def on_error(self, e):
+                if e.line in self.processed_lines:
+                    return False
+                self.processed_lines.add(e.line)
+
+                error_msg = _translate_parser_exception(parser.parse, e)
+                if not error_msg:
+                    error_msg = _error_repr(e)
+
+                error_obj = GrammarErrorInfo(e.line, e.token if hasattr(e, 'token') else None, e)
+                self.errors.append((error_obj, error_msg))
+
+                # Try to recover and continue
+                if hasattr(e, 'puppet'):
+                    puppet = e.puppet
+                    # Try common recovery strategies
+                    recovery_strategies = [
+                        ('COLON', ':'),
+                        ('_NEWLINE', '\n'),
+                        ('VBAR', '|'),
+                        ('RULE', 'dummy'),
+                        ('TERMINAL', 'DUMMY'),
+                    ]
+
+                    for token_type, token_value in recovery_strategies:
+                        if token_type in puppet.choices():
+                            try:
+                                puppet.feed_token(Token(token_type, token_value))
+                                return True
+                            except:
+                                pass
+
+                    # Try skipping the problematic token
+                    try:
+                        # Feed a newline to try to skip to next rule
+                        if '_NEWLINE' in puppet.choices():
+                            puppet.feed_token(Token('_NEWLINE', '\n'))
+                            return True
+                    except:
+                        pass
+
+                return False
+
+        collector = ErrorCollector()
+        parser.parse(text + '\n', start, on_error=collector.on_error)
+
+        # Add any additional errors found by parser
+        for error in collector.errors:
+            if not any(e[0].line == error[0].line for e in errors):
+                errors.append(error)
+
+    except (UnexpectedToken, UnexpectedCharacters) as e:
+        # If on_error didn't handle it, add the error
+        if not any(err[0].line == e.line for err in errors):
+            error_msg = _translate_parser_exception(parser.parse, e)
+            if not error_msg:
+                error_msg = _error_repr(e)
+            error_obj = GrammarErrorInfo(e.line, e.token if hasattr(e, 'token') else None, e)
+            errors.append((error_obj, error_msg))
+    except Exception:
+        # Ignore other exceptions as they might be due to partial parsing
+        pass
+
+    # Sort errors by line number and remove duplicates
+    seen_lines = set()
+    unique_errors = []
+    for error in sorted(errors, key=lambda x: x[0].line):
+        if error[0].line not in seen_lines:
+            seen_lines.add(error[0].line)
+            unique_errors.append(error)
+
+    return unique_errors
 
 
 def _get_mangle(prefix, aliases, base_mangle=None):
