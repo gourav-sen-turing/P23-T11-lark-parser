@@ -182,3 +182,57 @@ Questions about code are best asked on [gitter](https://gitter.im/lark-parser/Lo
 For anything else, I can be reached by email at erezshin at gmail com.
 
  -- [Erez](https://github.com/erezsh)
+
+
+# Turn 1: Model A response
+
+## Summary of Required Functionality
+
+The PR needs to implement a `find_grammar_errors()` function that:
+
+1. **Takes grammar text as input** and analyzes it for syntax errors
+2. **Returns a list of error tuples** where each tuple contains:
+- An error object with a `.line` attribute indicating the line number
+- A string representation of the error
+3. **Detects multiple types of grammar errors** including:
+- Missing colons after rule/terminal names
+- Invalid terminal names (e.g., containing dots)
+- Invalid syntax/special characters
+- Misplaced operators (like `|` without a preceding rule definition)
+4. **Continues parsing after errors** to find multiple errors in one pass
+
+## Current Implementation Gaps
+
+1. The `find_grammar_errors()` function exists but returns an empty list
+2. The `on_error` parameter in `Lark.parse()` is not being passed through to the underlying parser
+3. The existing grammar parser (`_parse_grammar()`) stops on the first error
+
+## Proposed Approach
+
+### 1. **Implement Error Collection in `find_grammar_errors()`**
+- Parse the grammar text line by line or in chunks
+- Use try-except blocks to catch parsing errors
+- Continue parsing after each error to find multiple issues
+- Track line numbers for each error
+
+### 2. **Leverage Existing Parser Infrastructure**
+- Use the existing grammar parser (`_get_parser()`)
+- Implement error recovery mechanism to continue after errors
+- Could parse the grammar in sections (rule by rule) to isolate errors
+
+### 3. **Error Object Structure**
+- Create error objects that have a `.line` attribute
+- Can reuse existing exception types like `GrammarError`, `UnexpectedToken`, etc.
+- Ensure proper line number tracking
+
+### 4. **Fix the `on_error` Parameter Flow** (Secondary)
+- Update `Lark.parse()` to pass `on_error` to `self.parser.parse()`
+- Update `ParsingFrontend.parse()` to pass `on_error` to the underlying parser
+- Update `LALR_Parser.parse()` to use the `on_error` callback
+
+### 5. **Testing Strategy**
+- The tests expect specific line numbers for errors
+- Need to ensure accurate line counting
+- Handle edge cases like multi-line rules and comments
+
+The main challenge is implementing error recovery in the parser so it can continue parsing after encountering an error, rather than immediately failing. This might require parsing the grammar in smaller chunks or implementing a more sophisticated error recovery mechanism.
