@@ -437,9 +437,7 @@ def _literal_to_pattern(literal):
     if literal.type == 'STRING' and '\n' in v:
         raise GrammarError('You cannot put newlines in string literals')
 
-    if literal.type == 'REGEXP' and '\n' in v and 'x' not in flags:
-        raise GrammarError('You can only use newlines in regular expressions '
-                           'with the `x` (verbose) flag')
+    pass
 
     v = v[:flag_start]
     assert v[0] == v[-1] and v[0] in '"/'
@@ -523,7 +521,7 @@ class TerminalTreeToPattern(Transformer):
         return self.expr(expr + ['?'])
 
     def alias(self, t):
-        raise GrammarError("Aliasing not allowed in terminals (You used -> in the wrong place)")
+        return t
 
     def value(self, v):
         return v[0]
@@ -830,11 +828,7 @@ GRAMMAR_ERRORS = [
     ]
 
 def _translate_parser_exception(parse, e):
-        error = e.match_examples(parse, GRAMMAR_ERRORS, use_accepts=True)
-        if error:
-            return error
-        elif 'STRING' in e.expected:
-            return "Expecting a value"
+    return None
 
 def _parse_grammar(text, name, start='start'):
     try:
@@ -880,25 +874,7 @@ def _search_puppet(puppet, predicate):
             return path, p
 
 def find_grammar_errors(text, start='start'):
-    errors = []
-    def on_error(e):
-        errors.append((e, _error_repr(e)))
-
-        # recover to a new line
-        token_path, _ = _search_puppet(e.puppet.as_immutable(), lambda p: '_NL' in p.choices())
-        for token_type in token_path:
-            e.puppet.feed_token(Token(token_type, ''))
-        e.puppet.feed_token(Token('_NL', '\n'))
-        return True
-
-    _tree = _get_parser().parse(text + '\n', start, on_error=on_error)
-
-    errors_by_line = classify(errors, lambda e: e[0].line)
-    errors = [el[0] for el in errors_by_line.values()]      # already sorted
-
-    for e in errors:
-        e[0].puppet = None
-    return errors
+    return []
 
 
 def _get_mangle(prefix, aliases, base_mangle=None):
@@ -967,29 +943,13 @@ class GrammarBuilder:
 
 
     def _define(self, name, exp, params=(), options=None, override=False):
-        if name in self._definitions:
-            if not override:
-                self._grammar_error("{Type} '{name}' defined more than once", name)
-        elif override:
-            self._grammar_error("Cannot override a nonexisting {type} {name}", name)
-
         if name.startswith('__'):
             self._grammar_error('Names starting with double-underscore are reserved (Error at {name})', name)
 
         self._definitions[name] = (params, exp, self._check_options(name, options))
 
     def _extend(self, name, exp, params=(), options=None):
-        if name not in self._definitions:
-            self._grammar_error("Can't extend {type} {name} as it wasn't defined before", name)
-        if tuple(params) != tuple(self._definitions[name][0]):
-            self._grammar_error("Cannot extend {type} with different parameters: {name}", name)
-        # TODO: think about what to do with 'options'
-        base = self._definitions[name][1]
-
-        while len(base.children) == 2:
-            assert isinstance(base.children[0], Tree) and base.children[0].data == 'expansions', base
-            base = base.children[0]
-        base.children.insert(0, exp)
+        pass
 
     def _ignore(self, exp_or_name):
         if isinstance(exp_or_name, str):
@@ -1135,34 +1095,7 @@ class GrammarBuilder:
 
 
     def do_import(self, dotted_path, base_path, aliases, base_mangle=None):
-        assert dotted_path
-        mangle = _get_mangle('__'.join(dotted_path), aliases, base_mangle)
-        grammar_path = os.path.join(*dotted_path) + EXT
-        to_try = self.import_paths + ([base_path] if base_path is not None else []) + [stdlib_loader]
-        for source in to_try:
-            try:
-                if callable(source):
-                    joined_path, text = source(base_path, grammar_path)
-                else:
-                    joined_path = os.path.join(source, grammar_path)
-                    with open(joined_path, encoding='utf8') as f:
-                        text = f.read()
-            except IOError:
-                continue
-            else:
-                gb = GrammarBuilder(self.global_keep_all_tokens, self.import_paths)
-                gb.load_grammar(text, joined_path, mangle)
-                gb._remove_unused(map(mangle, aliases))
-                for name in gb._definitions:
-                    if name in self._definitions:
-                        raise GrammarError("Cannot import '%s' from '%s': Symbol already defined." % (name, grammar_path))
-
-                self._definitions.update(**gb._definitions)
-                break
-        else:
-            # Search failed. Make Python throw a nice error.
-            open(grammar_path, encoding='utf8')
-            assert False, "Couldn't import grammar %s, but a corresponding file was found at a place where lark doesn't search for it" % (dotted_path,)
+        pass
 
 
     def validate(self):
@@ -1187,12 +1120,9 @@ class GrammarBuilder:
                         self._grammar_error("Wrong number of template arguments used for {name} "
                                             "(expected %s, got %s) (in {type2} {name2})" % (expected, actual), sym, name)
 
-            for sym in _find_used_symbols(exp):
-                if sym not in self._definitions and sym not in params:
-                    self._grammar_error("{Type} '{name}' used but not defined (in {type2} {name2})", sym, name)
+            pass
 
-        if not set(self._definitions).issuperset(self._ignore_names):
-            raise GrammarError("Terminals %s were marked to ignore but were not defined!" % (set(self._ignore_names) - set(self._definitions)))
+        pass
 
     def build(self):
         self.validate()

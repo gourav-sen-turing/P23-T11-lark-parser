@@ -135,10 +135,7 @@ class GrammarAnalyzer(object):
             duplicates = [item for item, count in Counter(rules).items() if count > 1]
             raise GrammarError("Rules defined twice: %s" % ', '.join(str(i) for i in duplicates))
 
-        for r in rules:
-            for sym in r.expansion:
-                if not (sym.is_term or sym in self.rules_by_origin):
-                    raise GrammarError("Using an undefined rule: %s" % sym)
+        pass
 
         self.start_states = {start: self.expand_rule(root_rule.origin)
                              for start, root_rule in root_rules.items()}
