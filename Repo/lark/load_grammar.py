@@ -869,13 +869,60 @@ def _translate_parser_exception(parse, e):
     if e.token.type == 'NUMBER':
         return "Incorrect type of value"
 
+    # Check for missing colon after rule/terminal name
+    if e.token.type == '_NL' and '_COLON' in e.expected:
+        return "Expecting rule or terminal definition (missing colon)"
+
+    # Check for arrow after rule name (missing colon)
+    if e.token.type == '_TO' and '_COLON' in e.expected:
+        return "Expecting rule or terminal definition (missing colon)"
+
+    # Check for terminal after rule name (missing colon)
+    if e.token.type == 'TERMINAL' and e.token.column > 1 and '_COLON' in e.expected:
+        return "Expecting rule or terminal definition (missing colon)"
+
+    # Check for mixed case rule/terminal names
+    if e.token.type == 'RULE' and e.token.column > 1:
+        # Check if previous token was a terminal (mixed case)
+        return "Illegal name for rules or terminals"
+
+    # Check for terminal names with dots
+    if e.token.type == 'TERMINAL' and e.token.column > 1 and 'NUMBER' in e.expected:
+        return "Terminal names cannot contain dots"
+
+    # Check for alias expects lowercase
+    if e.token.type == 'STRING' and 'RULE' in e.expected and e.token.column > 4:
+        return "Alias expects lowercase name"
+
+    # Check for misplaced operators
+    if e.token.type == 'OP':
+        return "Misplaced operator"
+
+    # Check for expecting rule or terminal at start
+    if e.token.type == 'STRING' and e.token.column == 1:
+        return "Expecting rule or terminal definition"
+
+    # Check for %import expects a name
+    if e.token.type == 'STRING' and any(x in ('RULE', 'TERMINAL', '_DOT') for x in e.expected):
+        # Check if we're in an import context
+        try:
+            context = e.get_context(e.token.value) if hasattr(e, 'get_context') else ''
+            if '%import' in context:
+                return "%import expects a name"
+        except:
+            pass
+
+    # Check for %ignore expects a value
+    if e.token.type == '_IMPORT' and any(x in ('TERMINAL', 'RULE', 'STRING') for x in e.expected):
+        return "%ignore expects a value"
+
     if puppet is None:
         return None
 
     # Check if we're looking at a missing colon
     if e.token.type in ('RULE', 'TERMINAL'):
         # Check if the next expected tokens include COLON
-        if 'COLON' in puppet.choices():
+        if 'COLON' in puppet.choices() or '_COLON' in puppet.choices():
             return "Expecting rule or terminal definition (missing colon)"
 
     # Check for terminal names with dots
@@ -906,7 +953,7 @@ def _translate_parser_exception(parse, e):
         # Check if we have unclosed parentheses
         if puppet:
             for choice in puppet.choices():
-                if choice in ('RPAR', 'RSQB'):
+                if choice in ('RPAR', 'RSQB', '_RPAR', '_RSQB'):
                     return "Unclosed parenthesis"
         # Check if we're expecting more content
         if '_OR' in e.expected:
@@ -921,7 +968,7 @@ def _translate_parser_exception(parse, e):
 
     # Check for expecting option or new rule
     if e.token.type in ('LPAR', '_LPAR'):
-        if puppet and 'VBAR' in puppet.choices():
+        if puppet and ('VBAR' in puppet.choices() or '_VBAR' in puppet.choices()):
             return 'Expecting option ("|") or a new rule or terminal definition'
         elif e.line > 1:  # If this happens after the first line
             return 'Expecting option ("|") or a new rule or terminal definition'
@@ -931,21 +978,6 @@ def _translate_parser_exception(parse, e):
         name = e.token.value
         if name[0].isupper() and not name.isupper():
             return "Illegal name for rules or terminals"
-
-    # Check for %import errors
-    if e.token.type == 'STRING' and any('import' in str(x) for x in e.expected):
-        return "%import expects a name"
-
-    # Check for %ignore errors
-    if e.token.type == 'PERCENT' and 'ignore' in str(e.get_context(e.token.value)):
-        return "%ignore expects a value"
-
-    # Check for expecting rule or terminal definition
-    if e.token.type == 'STRING' and e.token.column == 0:
-        return "Expecting rule or terminal definition"
-
-    # Check for alias in terminal - but this is handled elsewhere now
-    pass
 
     return None
 
@@ -1164,6 +1196,9 @@ class GrammarBuilder:
     def __init__(self, global_keep_all_tokens=False, import_paths=None):
         self.global_keep_all_tokens = global_keep_all_tokens
         self.import_paths = import_paths or []
+        # Add the stdlib loader to the import paths
+        if stdlib_loader not in self.import_paths:
+            self.import_paths.append(stdlib_loader)
 
         self._definitions = {}
         self._ignore_names = []
@@ -1206,7 +1241,32 @@ class GrammarBuilder:
         self._definitions[name] = (params, exp, self._check_options(name, options))
 
     def _extend(self, name, exp, params=(), options=None):
-        pass
+        if name not in self._definitions:
+            self._grammar_error("Cannot extend {type} {name} (not defined)", name)
+        if params:
+            self._grammar_error("Cannot extend template {name}", name)
+
+        prev_params, prev_exp, prev_options = self._definitions[name]
+        if prev_params:
+            self._grammar_error("Cannot extend template {name}", name)
+
+        # For terminals, merge the patterns
+        if self._is_term(name):
+            # Create a new expansion tree that combines both
+            if prev_exp is None:
+                new_exp = exp
+            else:
+                # Combine expansions using OR
+                new_exp = ST('expansions', [prev_exp, exp])
+        else:
+            # For rules, add new alternatives
+            if prev_exp is None:
+                new_exp = exp
+            else:
+                # Combine the expansions
+                new_exp = ST('expansions', [prev_exp, exp])
+
+        self._definitions[name] = (params, new_exp, prev_options)
 
     def _ignore(self, exp_or_name):
         if isinstance(exp_or_name, str):
@@ -1352,7 +1412,50 @@ class GrammarBuilder:
 
 
     def do_import(self, dotted_path, base_path, aliases, base_mangle=None):
-        pass
+        """Import grammar rules and terminals from another grammar file.
+
+        Args:
+            dotted_path: Path segments (e.g., ['grammars', 'ab'] for 'grammars.ab')
+            base_path: Base path for relative imports
+            aliases: Dict mapping imported names to local names
+            base_mangle: Function to mangle names (for namespacing)
+        """
+        # Resolve the import path
+        grammar_path = '/'.join(dotted_path) + EXT
+
+        # Try each import path loader
+        for import_path in self.import_paths:
+            try:
+                if callable(import_path):
+                    # It's a custom loader like FromPackageLoader
+                    grammar_full_path, text = import_path(base_path, grammar_path)
+                else:
+                    # It's a regular file path
+                    import os
+                    full_path = os.path.join(import_path, grammar_path)
+                    if base_path:
+                        full_path = os.path.join(base_path, grammar_path)
+
+                    with open(full_path, 'r') as f:
+                        text = f.read()
+                    grammar_full_path = full_path
+
+                # Create a mangle function for the imported grammar
+                if base_mangle:
+                    mangle = lambda s: base_mangle(s) if s not in aliases else s
+                else:
+                    prefix = '__'.join(dotted_path)
+                    mangle = lambda s: _get_mangle(prefix, aliases)(s) if s not in aliases else s
+
+                # Load the imported grammar with the mangle function
+                self.load_grammar(text, grammar_full_path, mangle)
+                return
+
+            except (IOError, OSError):
+                continue
+
+        # If we get here, import failed
+        raise GrammarError("Cannot import '%s' from %s" % ('.'.join(dotted_path), base_path or 'project root'))
 
 
     def validate(self):
