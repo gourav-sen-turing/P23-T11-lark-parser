@@ -109,7 +109,7 @@ class ParsingFrontend(Serialize):
             start ,= start
 
         stream = text if self.skip_lexer else LexerThread(self.lexer, text)
-        return self.parser.parse(stream, start)
+        return self.parser.parse(stream, start, on_error=on_error)
 
 
 def get_frontend(parser, lexer):

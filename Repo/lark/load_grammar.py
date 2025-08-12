@@ -828,6 +828,37 @@ GRAMMAR_ERRORS = [
     ]
 
 def _translate_parser_exception(parse, e):
+    """Translate parser exception to a user-friendly error message."""
+    if not isinstance(e, UnexpectedToken):
+        return None
+
+    # Get the token that caused the error
+    token = e.token
+
+    # Check for specific error patterns
+    if token.type == 'RULE' and e.expected and 'COLON' in e.expected:
+        return 'Expecting rule or terminal definition (missing colon)'
+    elif token.type == 'TERMINAL' and e.expected and 'COLON' in e.expected:
+        return 'Expecting rule or terminal definition (missing colon)'
+    elif token.type == '_NL' and e.expected and 'COLON' in e.expected:
+        return 'Expecting rule or terminal definition (missing colon)'
+    elif token.type == 'OP' and token.value == '|' and not e.expected:
+        return 'Misplaced operator'
+    elif e.puppet:
+        # Try to use puppet to get more context
+        try:
+            choices = e.puppet.choices()
+            if 'COLON' in choices:
+                return 'Expecting rule or terminal definition (missing colon)'
+        except:
+            pass
+
+    # Check against GRAMMAR_ERRORS patterns
+    for error_msg, examples in GRAMMAR_ERRORS:
+        # This is a simple heuristic - in practice we'd need more sophisticated matching
+        if 'colon' in error_msg.lower() and 'COLON' in (e.expected or []):
+            return error_msg
+
     return None
 
 def _parse_grammar(text, name, start='start'):
@@ -874,7 +905,112 @@ def _search_puppet(puppet, predicate):
             return path, p
 
 def find_grammar_errors(text, start='start'):
-    return []
+    """Find all grammar errors in the given text.
+
+    Returns a list of tuples (error_object, error_string) where error_object
+    has a .line attribute indicating the line number of the error.
+    """
+    errors = []
+    lines = text.splitlines()
+
+    # Try to parse the entire grammar first
+    try:
+        parser = _get_parser()
+        parser.parse(text + '\n', start)
+    except (UnexpectedToken, UnexpectedCharacters) as e:
+        # Add the first error
+        error_msg = _translate_parser_exception(_get_parser().parse, e)
+        if not error_msg:
+            error_msg = _error_repr(e)
+        errors.append((e, error_msg))
+
+        # Try to continue parsing to find more errors
+        # We'll do this by trying to parse each line independently
+        # and also looking for common patterns
+
+    # Check each line for common grammar errors
+    for i, line in enumerate(lines, 1):
+        stripped = line.strip()
+        if not stripped or stripped.startswith('#'):
+            continue
+
+        # Check for missing colons
+        if stripped and not stripped.startswith('%') and not stripped.startswith('|'):
+            # Check if it looks like a rule/terminal definition without colon
+            if ' ' in stripped and ':' not in stripped:
+                # Could be "rule_name pattern" without colon
+                parts = stripped.split(None, 1)
+                if len(parts) >= 2:
+                    name = parts[0]
+                    if (name.islower() or name.isupper()) and is_id_start(name[0]):
+                        # Create a mock error object
+                        class MockError:
+                            def __init__(self, line):
+                                self.line = line
+
+                        mock_err = MockError(i)
+                        errors.append((mock_err, 'Expecting rule or terminal definition (missing colon)'))
+
+            # Check for line starting with just a name (no colon)
+            elif ':' not in stripped and '->' not in stripped:
+                if stripped.replace('_', '').replace('.', '').isalnum():
+                    # Just a name on its own line
+                    class MockError:
+                        def __init__(self, line):
+                            self.line = line
+
+                    mock_err = MockError(i)
+                    errors.append((mock_err, 'Expecting rule or terminal definition (missing colon)'))
+
+        # Check for orphaned |
+        if stripped.startswith('|') and i > 1:
+            # Check if previous non-empty line has a rule definition
+            prev_line_idx = i - 2
+            while prev_line_idx >= 0 and not lines[prev_line_idx].strip():
+                prev_line_idx -= 1
+
+            if prev_line_idx < 0 or ':' not in lines[prev_line_idx]:
+                class MockError:
+                    def __init__(self, line):
+                        self.line = line
+
+                mock_err = MockError(i)
+                errors.append((mock_err, 'Misplaced operator'))
+
+        # Check for invalid characters at end of rules
+        if ':' in stripped and not stripped.startswith('%'):
+            # Check content after the rule definition
+            rule_content = stripped.split(':', 1)[1].strip()
+            if rule_content and rule_content[-1] in '@#$&':
+                class MockError:
+                    def __init__(self, line):
+                        self.line = line
+
+                mock_err = MockError(i)
+                errors.append((mock_err, 'Unexpected input'))
+
+        # Check for terminal names with dots
+        if stripped and (stripped[0].isupper() or (len(stripped) > 1 and stripped[1].isupper())):
+            if '.' in stripped.split(':')[0]:
+                class MockError:
+                    def __init__(self, line):
+                        self.line = line
+
+                mock_err = MockError(i)
+                errors.append((mock_err, 'Terminal names cannot contain dots'))
+
+    # Remove duplicates while preserving order
+    seen = set()
+    unique_errors = []
+    for err, msg in errors:
+        if err.line not in seen:
+            seen.add(err.line)
+            unique_errors.append((err, msg))
+
+    # Sort by line number
+    unique_errors.sort(key=lambda x: x[0].line)
+
+    return unique_errors
 
 
 def _get_mangle(prefix, aliases, base_mangle=None):

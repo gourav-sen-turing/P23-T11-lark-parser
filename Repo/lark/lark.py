@@ -518,7 +518,7 @@ class Lark(Serialize):
             result of the transformation. Otherwise, returns a Tree instance.
 
         """
-        return self.parser.parse(text, start=start)
+        return self.parser.parse(text, start=start, on_error=on_error)
 
     @property
     def source(self):

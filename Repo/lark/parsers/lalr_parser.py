@@ -34,7 +34,7 @@ class LALR_Parser(Serialize):
         return self._parse_table.serialize(memo)
 
     def parse(self, lexer, start, on_error=None):
-        return self.parser.parse(lexer, start)
+        return self.parser.parse(lexer, start, on_error=on_error)
 
 
 class ParseConf(object):
@@ -131,12 +131,12 @@ class _Parser(object):
         self.callbacks = callbacks
         self.debug = debug
 
-    def parse(self, lexer, start, value_stack=None, state_stack=None):
+    def parse(self, lexer, start, value_stack=None, state_stack=None, on_error=None):
         parse_conf = ParseConf(self.parse_table, self.callbacks, start)
         parser_state = ParserState(parse_conf, lexer, state_stack, value_stack)
-        return self.parse_from_state(parser_state)
+        return self.parse_from_state(parser_state, on_error=on_error)
 
-    def parse_from_state(self, state):
+    def parse_from_state(self, state, on_error=None):
         # Main LALR-parser loop
         try:
             token = None
@@ -150,6 +150,10 @@ class _Parser(object):
                 e.puppet = ParserPuppet(self, state, state.lexer)
             except NameError:
                 pass
+            if on_error:
+                if on_error(e):
+                    # Resume parsing
+                    return e.puppet.resume_parse()
             raise e
         except Exception as e:
             if self.debug:
@@ -162,4 +166,3 @@ class _Parser(object):
 
             raise
 ###}
-
